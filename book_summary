@@ -1,0 +1,130 @@
+{
+  "name": "book-summary-backend",
+  "version": "1.0.0",
+  "main": "api/index.js",
+  "scripts": {
+    "start": "node api/index.js",
+    "dev": "vercel dev"
+  },
+  "dependencies": {
+    "axios": "^1.4.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.0.0",
+    "express": "^4.18.2",
+    "node-cache": "^5.1.2"
+  }
+}
+// api/index.js
+require('dotenv').config();
+const express = require('express');
+const axios = require('axios');
+const NodeCache = require('node-cache');
+const cors = require('cors');
+
+const app = express();
+app.use(express.json());
+app.use(cors());
+
+const cache = new NodeCache({ stdTTL: 60 * 60 * 6 }); // cache for 6 hours
+
+const NYT_API_KEY = process.env.NYT_API_KEY || '';
+const OPENAI_KEY = process.env.OPENAI_API_KEY || '';
+const GOOGLE_KEY = process.env.GOOGLE_BOOKS_API_KEY || '';
+
+if (!OPENAI_KEY) {
+  console.warn('Warning: OPENAI_API_KEY not set. Summarize endpoint will fail without it.');
+}
+
+// GET /nyt/best-sellers?list=combined-print-and-e-book-fiction
+app.get('/nyt/best-sellers', async (req, res) => {
+  try {
+    const list = req.query.list || 'combined-print-and-e-book-fiction';
+    const cacheKey = `nyt:${list}`;
+    let data = cache.get(cacheKey);
+    if (!data) {
+      if (!NYT_API_KEY) {
+        return res.status(400).json({ error: 'NYT_API_KEY not configured' });
+      }
+      const url = `https://api.nytimes.com/svc/books/v3/lists/current/${encodeURIComponent(list)}.json?api-key=${NYT_API_KEY}`;
+      const resp = await axios.get(url);
+      data = resp.data;
+      cache.set(cacheKey, data);
+    }
+    res.json(data);
+  } catch (err) {
+    console.error('nyt error', err?.response?.data || err.message || err);
+    res.status(500).json({ error: 'Failed to fetch NYT list' });
+  }
+});
+
+// GET /book/details?isbn=...
+app.get('/book/details', async (req, res) => {
+  try {
+    const isbn = req.query.isbn;
+    if (!isbn) return res.status(400).json({ error: 'isbn required' });
+    const cacheKey = `book:${isbn}`;
+    let data = cache.get(cacheKey);
+    if (!data) {
+      const gbUrl = `https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}${GOOGLE_KEY ? `&key=${GOOGLE_KEY}` : ''}`;
+      const g = await axios.get(gbUrl);
+      if (g.data.totalItems && g.data.items && g.data.items.length) {
+        data = g.data.items[0];
+      } else {
+        const ol = await axios.get(`https://openlibrary.org/api/books?bibkeys=ISBN:${isbn}&format=json&jscmd=data`);
+        data = ol.data[`ISBN:${isbn}`] || {};
+      }
+      cache.set(cacheKey, data, 60 * 60 * 24);
+    }
+    res.json(data);
+  } catch (err) {
+    console.error('book details error', err?.response?.data || err.message || err);
+    res.status(500).json({ error: 'Failed to fetch book details' });
+  }
+});
+
+// POST /summarize { title, author, description, extraText }
+app.post('/summarize', async (req, res) => {
+  try {
+    const { title, author, description = '', extraText = '' } = req.body;
+    if (!title) return res.status(400).json({ error: 'title required' });
+    const cacheKey = `summary:${title}:${author}`;
+    const cached = cache.get(cacheKey);
+    if (cached) return res.json(cached);
+
+    if (!OPENAI_KEY) return res.status(500).json({ error: 'OPENAI_API_KEY not configured' });
+
+    const userPrompt = `You are a helpful assistant that writes a concise, clear book summary and key takeaways.\nBook title: ${title}\nAuthor: ${author || 'Unknown'}\nAvailable description: ${description.trim()}\n\nUsing the above info and the optional extra context below, produce a JSON object with keys:\n- short_summary (3-5 sentences)\n- key_takeaways (a list of 5 concise takeaways)\n- plot_twists (if fiction, list any notable twists; otherwise empty)\n- overall_rating (one-line evaluation)\n- suggested_readers (one-line who will benefit)\n\nExtra context:\n${extraText}\nReturn ONLY valid JSON.`;
+
+    const openaiResp = await axios.post('https://api.openai.com/v1/chat/completions', {
+      model: process.env.OPENAI_MODEL || 'gpt-4o',
+      messages: [
+        { role: 'system', content: 'You are a precise book summarizer. Output valid JSON only.' },
+        { role: 'user', content: userPrompt }
+      ],
+      temperature: 0.2,
+      max_tokens: 800
+    }, {
+      headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' }
+    });
+
+    const text = openaiResp.data.choices?.[0]?.message?.content || '';
+    let parsed;
+    try { parsed = JSON.parse(text); }
+    catch (e) { parsed = { raw: text }; }
+
+    cache.set(cacheKey, parsed, 60 * 60 * 24);
+    res.json(parsed);
+  } catch (err) {
+    console.error('summarize error', err?.response?.data || err.message || err);
+    res.status(500).json({ error: 'Failed to generate summary' });
+  }
+});
+
+// Export app for Vercel serverless (do NOT call app.listen in serverless)
+module.exports = app;
+
+// If run locally with `node api/index.js` start server (useful for local testing)
+if (require.main === module) {
+  const PORT = process.env.PORT || 8080;
+  app.listen(PORT, () => console.log(`Server running locally on port ${PORT}`));
+}
